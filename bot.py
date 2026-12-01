@@ -3876,6 +3876,172 @@ def _handle_text_inner(event):
             push(TextMessage(text=f"✅ 收到 {manager} 的完成回報！00:00 彙整 📋"))
         return
 
+
+# ════════════════════════════════════════════════════════════
+# 艾薇戰隊 Web API（2026-12-01 起取代 LINE 推播流程）
+# ════════════════════════════════════════════════════════════
+IVY_APP_TOKEN = 'ivyquest-7f3a9c2e51d84b06'
+
+def _day_rows(date_str, session=None):
+    q = supabase_client.table('daily_reports').select('*').eq('report_date', date_str)
+    if session:
+        q = q.eq('session', session)
+    return q.execute().data or []
+
+def finalize_morning():
+    """11:00 結算：早上沒回報且非缺勤者補 not_reported（取代原 LINE 早報彙整）"""
+    if not supabase_client:
+        return
+    today = now_taipei().strftime('%Y-%m-%d')
+    try:
+        rows = _day_rows(today)
+        absent = {r['manager'] for r in rows if r['item_text'] in ABSENCE_TYPES}
+        has_morning = {r['manager'] for r in rows if r['session'] == 'morning' and r['status'] != 'not_reported'}
+        missing = [m for m in ALL_MEMBERS if m not in has_morning and m not in absent]
+        if missing:
+            supabase_insert_with_retry([
+                {'report_date': today, 'manager': m, 'session': 'morning',
+                 'item_text': '（未回報）', 'status': 'not_reported', 'reason': ''}
+                for m in missing])
+        logger.info(f'早報結算完成，未回報：{missing}')
+    except Exception as e:
+        logger.error(f'早報結算失敗：{e}')
+
+def finalize_evening():
+    """00:05 結算昨日：晚上沒回報者補 not_reported；缺勤者補免回報（取代原 LINE 晚報彙整）"""
+    if not supabase_client:
+        return
+    ydate = (now_taipei().date() - timedelta(days=1)).isoformat()
+    try:
+        rows = _day_rows(ydate)
+        vac = {r['manager']: r['item_text'] for r in rows
+               if r['session'] == 'morning' and r['item_text'] in ABSENCE_TYPES}
+        has_evening = {r['manager'] for r in rows if r['session'] == 'evening' and r['status'] != 'not_reported'}
+        inserts = []
+        for m in ALL_MEMBERS:
+            if m in has_evening:
+                continue
+            if m in vac:
+                inserts.append({'report_date': ydate, 'manager': m, 'session': 'evening',
+                                'item_text': vac[m], 'status': 'done', 'reason': f'{vac[m]}免回報'})
+            else:
+                inserts.append({'report_date': ydate, 'manager': m, 'session': 'evening',
+                                'item_text': '（未回報）', 'status': 'not_reported', 'reason': ''})
+        if inserts:
+            supabase_insert_with_retry(inserts)
+        logger.info(f'晚報結算完成 {ydate}：補 {len(inserts)} 筆')
+    except Exception as e:
+        logger.error(f'晚報結算失敗：{e}')
+
+def _api_auth():
+    return request.headers.get('X-Ivy-Token') == IVY_APP_TOKEN
+
+@app.after_request
+def _cors(resp):
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    resp.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-Ivy-Token'
+    resp.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+    return resp
+
+@app.route('/api/<path:_p>', methods=['OPTIONS'])
+def api_options(_p):
+    return ('', 204)
+
+@app.route('/api/data', methods=['GET'])
+def api_data():
+    from flask import jsonify
+    if not _api_auth():
+        abort(401)
+    d_from = request.args.get('from', '')
+    d_to = request.args.get('to', '')
+    if not re.match(r'^\d{4}-\d{2}-\d{2}$', d_from) or not re.match(r'^\d{4}-\d{2}-\d{2}$', d_to):
+        abort(400)
+    rows = []
+    offset = 0
+    while True:
+        batch = supabase_client.table('daily_reports')\
+            .select('report_date, manager, session, item_text, status, reason')\
+            .gte('report_date', d_from).lte('report_date', d_to)\
+            .order('report_date').range(offset, offset + 999).execute().data or []
+        rows.extend(batch)
+        if len(batch) < 1000:
+            break
+        offset += 1000
+    return jsonify({'members': ALL_MEMBERS, 'rows': rows})
+
+@app.route('/api/morning', methods=['POST'])
+def api_morning():
+    from flask import jsonify
+    if not _api_auth():
+        abort(401)
+    data = request.get_json(force=True)
+    member = data.get('member')
+    items = [str(i).strip() for i in (data.get('items') or []) if str(i).strip()]
+    if member not in ALL_MEMBERS or not items or len(items) > 30:
+        abort(400)
+    today = now_taipei().strftime('%Y-%m-%d')
+    supabase_client.table('daily_reports').delete()\
+        .eq('report_date', today).eq('manager', member).eq('session', 'morning').execute()
+    supabase_insert_with_retry([
+        {'report_date': today, 'manager': member, 'session': 'morning',
+         'item_text': it[:200], 'status': 'reported', 'reason': ''} for it in items])
+    return jsonify({'ok': True, 'count': len(items)})
+
+@app.route('/api/evening', methods=['POST'])
+def api_evening():
+    from flask import jsonify
+    if not _api_auth():
+        abort(401)
+    data = request.get_json(force=True)
+    member = data.get('member')
+    results = data.get('results') or []
+    tomorrow = [str(i).strip() for i in (data.get('tomorrow') or []) if str(i).strip()]
+    if member not in ALL_MEMBERS or not results or len(results) > 30:
+        abort(400)
+    rows = []
+    today = now_taipei().strftime('%Y-%m-%d')
+    for r in results:
+        item = str(r.get('item', '')).strip()[:200]
+        status = r.get('status')
+        reason = str(r.get('reason', '')).strip()[:200]
+        if not item or status not in ('done', 'incomplete'):
+            abort(400)
+        if status == 'incomplete' and not reason:
+            return jsonify({'ok': False, 'error': '未完成項目必須填寫原因'}), 422
+        rows.append({'report_date': today, 'manager': member, 'session': 'evening',
+                     'item_text': item, 'status': status, 'reason': reason})
+    supabase_client.table('daily_reports').delete()\
+        .eq('report_date', today).eq('manager', member).eq('session', 'evening').execute()
+    supabase_insert_with_retry(rows)
+    if tomorrow:
+        tdate = (now_taipei().date() + timedelta(days=1)).isoformat()
+        supabase_client.table('daily_reports').delete()\
+            .eq('report_date', tdate).eq('manager', member).eq('session', 'morning')\
+            .eq('reason', '前夜預提').execute()
+        supabase_insert_with_retry([
+            {'report_date': tdate, 'manager': member, 'session': 'morning',
+             'item_text': it[:200], 'status': 'reported', 'reason': '前夜預提'} for it in tomorrow[:30]])
+    return jsonify({'ok': True, 'count': len(rows), 'tomorrow': len(tomorrow)})
+
+@app.route('/api/vacation', methods=['POST'])
+def api_vacation():
+    from flask import jsonify
+    if not _api_auth():
+        abort(401)
+    data = request.get_json(force=True)
+    member = data.get('member')
+    dates = data.get('dates') or []
+    vac_type = data.get('type', '休假')
+    if member not in ALL_MEMBERS or vac_type not in ABSENCE_TYPES or not dates or len(dates) > 31:
+        abort(400)
+    if any(not re.match(r'^\d{4}-\d{2}-\d{2}$', d) for d in dates):
+        abort(400)
+    if data.get('cancel'):
+        cancel_vacation(member, dates)
+    else:
+        register_vacation(member, dates, vac_type)
+    return jsonify({'ok': True})
+
 # ── 排程器 ───────────────────────────────────────────────────
 scheduler = BackgroundScheduler(timezone=TZ)
 def self_ping():
@@ -3887,17 +4053,11 @@ def self_ping():
     except Exception as e:
         logger.warning(f'自我喚醒失敗：{e}')
 
-scheduler.add_job(self_ping,             'interval', minutes=10)
-scheduler.add_job(send_monthly_report,   'cron', day=1, hour=8, minute=0)
-# scheduler.add_job(send_weekly_report,    'cron', day_of_week='mon', hour=8, minute=0)  # 已停用
-scheduler.add_job(check_missing_reports, 'cron', hour=8,  minute=20)
-scheduler.add_job(check_overdue_items,   'cron', hour=8,  minute=30)
-scheduler.add_job(send_morning_prompt,   'cron', hour=9,  minute=0)
-scheduler.add_job(send_morning_reminder, 'cron', hour=10, minute=0)
-scheduler.add_job(send_morning_summary,  'cron', hour=11, minute=0)
-scheduler.add_job(send_evening_prompt,   'cron', hour=21, minute=0)
-scheduler.add_job(send_evening_reminder, 'cron', hour=23, minute=0)
-scheduler.add_job(send_evening_summary,  'cron', hour=0,  minute=0)
+scheduler.add_job(self_ping,         'interval', minutes=10)
+# ── 2026-12-01 改版：改用艾薇戰隊網頁回報，停用全部 LINE 推播排程 ──
+# LINE webhook（群組打字回報、休假指令）保留作為過渡期備援
+scheduler.add_job(finalize_morning,  'cron', hour=11, minute=0)   # 結算早報缺漏（不推播）
+scheduler.add_job(finalize_evening,  'cron', hour=0,  minute=5)   # 結算昨日晚報缺漏（不推播）
 scheduler.start()
 logger.info('排程器已啟動')
 
