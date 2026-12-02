@@ -3979,13 +3979,15 @@ def api_morning():
     items = [str(i).strip() for i in (data.get('items') or []) if str(i).strip()]
     if member not in ALL_MEMBERS or not items or len(items) > 30:
         abort(400)
-    today = now_taipei().strftime('%Y-%m-%d')
+    now = now_taipei()
+    today = now.strftime('%Y-%m-%d')
+    late = now.hour >= 12   # 12:00 後補報：照樣記錄，但不計早報分
     supabase_client.table('daily_reports').delete()\
         .eq('report_date', today).eq('manager', member).eq('session', 'morning').execute()
     supabase_insert_with_retry([
         {'report_date': today, 'manager': member, 'session': 'morning',
-         'item_text': it[:200], 'status': 'reported', 'reason': ''} for it in items])
-    return jsonify({'ok': True, 'count': len(items)})
+         'item_text': it[:200], 'status': 'reported', 'reason': '補報' if late else ''} for it in items])
+    return jsonify({'ok': True, 'count': len(items), 'late': late})
 
 @app.route('/api/evening', methods=['POST'])
 def api_evening():
@@ -4056,7 +4058,7 @@ def self_ping():
 scheduler.add_job(self_ping,         'interval', minutes=10)
 # ── 2026-12-01 改版：改用艾薇戰隊網頁回報，停用全部 LINE 推播排程 ──
 # LINE webhook（群組打字回報、休假指令）保留作為過渡期備援
-scheduler.add_job(finalize_morning,  'cron', hour=11, minute=0)   # 結算早報缺漏（不推播）
+scheduler.add_job(finalize_morning,  'cron', hour=12, minute=0)   # 結算早報缺漏（不推播）
 scheduler.add_job(finalize_evening,  'cron', hour=0,  minute=5)   # 結算昨日晚報缺漏（不推播）
 scheduler.start()
 logger.info('排程器已啟動')
