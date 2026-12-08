@@ -3981,13 +3981,34 @@ def api_morning():
         abort(400)
     now = now_taipei()
     today = now.strftime('%Y-%m-%d')
-    late = now.hour >= 12   # 12:00 後補報：照樣記錄，但不計早報分
+    late = now.hour >= 12   # 12:00 後的「新項目」標補報；既有項目保留原標記（前夜預提/準時）
+    existing = {}
+    try:
+        prev = supabase_client.table('daily_reports').select('item_text, reason')\
+            .eq('report_date', today).eq('manager', member)\
+            .eq('session', 'morning').eq('status', 'reported').execute().data or []
+        existing = {r['item_text']: (r['reason'] or '') for r in prev}
+    except Exception as e:
+        logger.error(f'讀取既有早報失敗：{e}')
     supabase_client.table('daily_reports').delete()\
         .eq('report_date', today).eq('manager', member).eq('session', 'morning').execute()
-    supabase_insert_with_retry([
-        {'report_date': today, 'manager': member, 'session': 'morning',
-         'item_text': it[:200], 'status': 'reported', 'reason': '補報' if late else ''} for it in items])
-    return jsonify({'ok': True, 'count': len(items), 'late': late})
+    rows = []
+    any_new_late = False
+    for it in items:
+        it = it[:200]
+        if it in existing:
+            reason = existing[it]          # 保留 前夜預提 / ''（準時）/ 追加 / 補報
+        else:
+            reason = '補報' if late else ''
+            if late:
+                any_new_late = True
+    # 重新組 rows（保序）
+    rows = [{'report_date': today, 'manager': member, 'session': 'morning',
+             'item_text': it[:200], 'status': 'reported',
+             'reason': existing.get(it[:200], '補報' if late else '')} for it in items]
+    supabase_insert_with_retry(rows)
+    first_submit_late = late and not existing
+    return jsonify({'ok': True, 'count': len(items), 'late': first_submit_late})
 
 @app.route('/api/evening', methods=['POST'])
 def api_evening():
